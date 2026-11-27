@@ -52,9 +52,10 @@ tar -xf ffmpeg-7.1.5.tar.xz
 
 官方编译说明：https://trac.ffmpeg.org/wiki/CompilationGuide/Android
 
-修改 `build-ffmpeg-android.sh` 顶部的 `NDK_PATH` 变量为你的实际 NDK 路径（并确认已装好 `make` 等工具），然后执行：
+先指定 NDK 路径（并确认已装好 `make` 等工具），然后执行：
 
 ```shell
+export ANDROID_NDK_ROOT=/home/louis/AndroidDev/android-ndk-r28c
 chmod +x build-ffmpeg-android.sh
 ./build-ffmpeg-android.sh
 ```
@@ -69,7 +70,7 @@ chmod +x build-ffmpeg-android.sh
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `NDK_PATH` | `$(pwd)/android-ndk-r28c` | NDK 安装路径 |
+| `ANDROID_NDK_ROOT` | 必填 | NDK 安装路径，如 `/home/louis/AndroidDev/android-ndk-r28c` |
 | `API_LEVEL` | `24` | 最小 Android API 级别 |
 | `JOBS` | `$(nproc)` | 编译并行线程数 |
 | `BUILD_BASE_DIR` | `$(pwd)/ffmpeg-build` | 每架构独立的 out-of-tree 构建目录 |
@@ -86,6 +87,7 @@ chmod +x build-ffmpeg-android.sh
 
 ```shell
 export OPENSSL_ROOT_DIR="$(pwd)/openssl-android"
+export ANDROID_NDK_ROOT=/home/louis/AndroidDev/android-ndk-r28c
 chmod +x build-ffmpeg-android.sh
 ./build-ffmpeg-android.sh
 ```

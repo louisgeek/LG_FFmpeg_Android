@@ -18,15 +18,17 @@
 
 set -euo pipefail
 
-# 记录每个架构最终是否用上 OpenSSL，供最终摘要输出
+# 记录每个架构最终是否用上 OpenSSL、16KB 对齐情况，供最终摘要输出
 declare -A SSL_STATUS=()
+declare -A PAGE16_STATUS=()
 
 # -----------------------------------------------------------------------------
 # 用户可配置变量 (修改此处即可，无需改动下方逻辑)
 # -----------------------------------------------------------------------------
-# NDK 路径 - 请修改为你的实际 NDK 路径
-# 推荐: Android SDK 目录下的 ndk/28.x 或手动下载的 android-ndk-r28c
-NDK_PATH="${NDK_PATH:-$(pwd)/android-ndk-r28c}"
+# NDK 路径 - 必须通过环境变量 ANDROID_NDK_ROOT 指定
+#   export ANDROID_NDK_ROOT=/home/louis/AndroidDev/android-ndk-r28c
+# 兼容旧的 NDK_PATH 覆盖
+NDK_PATH="${ANDROID_NDK_ROOT:-${NDK_PATH:-}}"
 
 # 最低 Android API 级别 (对应 minSdkVersion)
 # API 24 = Android 7.0 (Nougat)，现代应用推荐 24+
@@ -151,20 +153,44 @@ log_error() { echo -e "\033[1;31m[ERROR]\033[0m $*"; }
 
 # 16KB page size 要求 FFmpeg 和 OpenSSL 两边都对齐；这里只做检查告警
 verify_openssl_page_size() {
-    local libdir="$1"
+    local arch="$1" libdir="$2"
     local readelf="${TOOLCHAIN}/bin/llvm-readelf"
+    # Google 的 16KB 要求只针对 64 位库，32 位豁免
+    if [[ "${arch}" == "armeabi-v7a" || "${arch}" == "x86" ]]; then
+        PAGE16_STATUS["${arch}"]="32位豁免"
+        return 0
+    fi
+    PAGE16_STATUS["${arch}"]="未检查"
     [[ -x "${readelf}" ]] || return 0
-    local lib
+    local lib aligns a ok bad exp
     for lib in libssl.so libcrypto.so; do
         [[ -f "${libdir}/${lib}" ]] || continue
-        if ! "${readelf}" -lW "${libdir}/${lib}" 2>/dev/null | grep -Eq 'Align[[:space:]]+0x0*4000'; then
-            log_warn "${lib} 未检测到 16KB 段对齐(0x4000)，Android 15 / Google Play 可能判定不合规"
+        # readelf -l 的 Align 是表头，实际值在每行 LOAD 的最后一列
+        aligns=$("${readelf}" -lW "${libdir}/${lib}" 2>/dev/null | awk '$1 == "LOAD" {print $NF}')
+        [[ -n "${aligns}" ]] || continue
+        bad=0
+        while read -r a; do
+            [[ -z "${a}" ]] && continue
+            ok=0
+            case "${a}" in
+                0x*)     (( a >= 0x4000 )) && ok=1 ;;           # readelf: 0x4000
+                2\*\**)  exp="${a#2\*\*}"; (( exp >= 14 )) && ok=1 ;; # objdump: 2**14
+                *)       (( a >= 16384 )) && ok=1 ;;             # 十进制
+            esac
+            (( ok )) || bad=1
+        done <<<"${aligns}"
+        if (( bad )); then
+            PAGE16_STATUS["${arch}"]="未对齐"
+            log_warn "${lib} 存在 LOAD 段对齐小于 16KB(0x4000)，Android 15 / Google Play 可能判定不合规"
+        else
+            PAGE16_STATUS["${arch}"]="已对齐"
         fi
     done
 }
 
 check_prerequisites() {
     log_info "检查编译环境..."
+    [[ -n "${NDK_PATH}" ]] || { log_error "请先 export ANDROID_NDK_ROOT=/path/to/android-ndk-r28c"; exit 1; }
     [[ -d "${NDK_PATH}" ]] || { log_error "NDK 不存在: ${NDK_PATH}"; exit 1; }
     [[ -f "${TOOLCHAIN}/bin/aarch64-linux-android${API_LEVEL}-clang" ]] || {
         log_error "找不到 aarch64 编译器，请检查 NDK_PATH 和 API_LEVEL"; exit 1; }
@@ -279,9 +305,14 @@ build_arch() {
         extra_ldflags="${extra_ldflags} -L${ssl_libdir} -Wl,-rpath-link,${ssl_libdir}"
         extra_libs="-lssl -lcrypto"
         log_info "启用 OpenSSL (${ssl_mode}): ${ssl_prefix}"
-        [[ "${ssl_mode}" == "shared" ]] && verify_openssl_page_size "${ssl_libdir}"
+        if [[ "${ssl_mode}" == "shared" ]]; then
+            verify_openssl_page_size "${ARCH_DIR}" "${ssl_libdir}"
+        else
+            PAGE16_STATUS["${ARCH_DIR}"]="静态链接(由 FFmpeg 链接保证)"
+        fi
     else
         log_warn "未启用 OpenSSL: https/rtmps 不可用（请放置 OpenSSL 产物或设置 OPENSSL_ROOT_DIR）"
+        PAGE16_STATUS["${ARCH_DIR}"]="未使用 OpenSSL"
     fi
     SSL_STATUS["${ARCH_DIR}"]="${ssl_mode}"
 
@@ -305,14 +336,6 @@ build_arch() {
         configure_flags+=(--enable-openssl --extra-libs="${extra_libs}")
     fi
 
-    # 没有 nasm 时 x86 汇编回退给 gas，产出的 .o 非 PIC，
-    # 链接 .so 报 R_386_32 relocation 错误。x86/x86_64 仅供模拟器，
-    # 走纯 C 即可，按架构彻底禁汇编（不影响 arm64/armv7）。
-    if [[ "${ARCH_DIR}" == "x86" || "${ARCH_DIR}" == "x86_64" ]]; then
-        log_warn "${ARCH_DIR} 禁用全部汇编 (--disable-asm)，规避非 PIC 链接错误"
-        configure_flags+=(--disable-asm)
-    fi
-
     # 条件启用 GPL / Nonfree
     if [[ "${ENABLE_GPL}" == "true" ]]; then
         log_warn "启用 GPL 组件 (--enable-gpl, --enable-version3, --enable-libx264, --enable-libx265)"
@@ -323,6 +346,14 @@ build_arch() {
         fi
     else
         log_info "使用纯 LGPL 配置 (无 GPL/Nonfree 组件)，商业用途安全"
+    fi
+
+    # 没有 nasm 时 x86 汇编回退给 gas，产出的 .o 非 PIC，
+    # 链接 .so 报 R_386_32 relocation 错误。x86/x86_64 仅供模拟器，
+    # 走纯 C 即可，按架构彻底禁汇编（不影响 arm64/armv7）。
+    if [[ "${ARCH_DIR}" == "x86" || "${ARCH_DIR}" == "x86_64" ]]; then
+        log_warn "${ARCH_DIR} 禁用全部汇编 (--disable-asm)，规避非 PIC 链接错误"
+        configure_flags+=(--disable-asm)
     fi
 
     log_info "执行 configure (out-of-tree: ${BUILD_DIR})..."
@@ -351,10 +382,11 @@ create_summary() {
             static) echo "  结论: 已启用 OpenSSL (static)，HTTPS 可用" ;;
             *)      echo "  结论: 未启用 OpenSSL，HTTPS 不可用" ;;
         esac
+        echo "  16KB: FFmpeg=已设置(-z max-page-size=16384), OpenSSL=${PAGE16_STATUS[${ARCH_DIR}]:-未检查}"
     done
     echo ""
-    log_info "头文件位于: \${OUTPUT_BASE_DIR}/<arch>/include/"
-    log_info "库文件位于: \${OUTPUT_BASE_DIR}/<arch>/lib/"
+    log_info "头文件位于: ${OUTPUT_BASE_DIR}/<arch>/include/"
+    log_info "库文件位于: ${OUTPUT_BASE_DIR}/<arch>/lib/"
     log_info ""
     log_info "=== LGPL 合规提示 ==="
     log_info "1. 仅编译了动态库 (.so)，允许最终用户替换库文件"
