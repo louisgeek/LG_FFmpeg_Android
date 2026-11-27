@@ -90,6 +90,8 @@ chmod +x build-ffmpeg-android.sh
 ./build-ffmpeg-android.sh
 ```
 
+> **打包**：动态链接 OpenSSL 时，`libssl.so`、`libcrypto.so` 必须和 FFmpeg 的 `libav*.so` 一起放进 `app/src/main/jniLibs/<abi>/`（即 APK 的 `lib/<abi>/`），否则运行时报 `dlopen failed: library "libssl.so" not found`。若 `lib/` 里只放 `.a` 走静态链接，则不需要额外放 OpenSSL 的 .so。
+
 ## 商业用途建议
 
 - 保持 `ENABLE_GPL=false`，仅使用纯 **LGPL** 组件，避免 GPL 传染。
