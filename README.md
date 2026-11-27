@@ -6,10 +6,12 @@ Android 平台 FFmpeg 动态库编译脚本。
 
 | 架构 | 目录 | 内容 |
 |------|------|------|
-| arm64-v8a | `ffmpeg-output/arm64-v8a/` | `include/` + `lib/*.so` |
-| armeabi-v7a | `ffmpeg-output/armeabi-v7a/` | `include/` + `lib/*.so` |
-| x86 | `ffmpeg-output/x86/` | `include/` + `lib/*.so` |
-| x86_64 | `ffmpeg-output/x86_64/` | `include/` + `lib/*.so` |
+| arm64-v8a | `ffmpeg-android/arm64-v8a/` | `include/` + `lib/*.so` |
+| armeabi-v7a | `ffmpeg-android/armeabi-v7a/` | `include/` + `lib/*.so` |
+| x86 | `ffmpeg-android/x86/` | `include/` + `lib/*.so` |
+| x86_64 | `ffmpeg-android/x86_64/` | `include/` + `lib/*.so` |
+
+编译中间产物（out-of-tree）在 `ffmpeg-build/<abi>/`，每架构独立，重新编译时会清空。
 
 ## 编译环境
 
@@ -50,28 +52,45 @@ tar -xf ffmpeg-7.1.5.tar.xz
 
 官方编译说明：https://trac.ffmpeg.org/wiki/CompilationGuide/Android
 
-修改 `build_ffmpeg.sh` 顶部的 `NDK_PATH` 变量为你的实际 NDK 路径（并确认已装好 `make` 等工具），然后执行：
+修改 `build-ffmpeg-android.sh` 顶部的 `NDK_PATH` 变量为你的实际 NDK 路径（并确认已装好 `make` 等工具），然后执行：
 
 ```shell
-chmod +x build_ffmpeg.sh
-./build_ffmpeg.sh
+chmod +x build-ffmpeg-android.sh
+./build-ffmpeg-android.sh
 ```
 
-默认编译后在 `ffmpeg-output/` 目录下生成不同平台的 `.so` 和 `include` 等文件。
+默认编译后在 `ffmpeg-android/` 目录下生成不同平台的 `.so` 和 `include` 等文件。
+
+脚本采用主流做法：每架构独立的 **out-of-tree** 构建目录（`ffmpeg-build/<abi>/`）、发布版 strip 符号、HTTPS 走 OpenSSL；全程不引入 GPL 组件。
 
 ## 配置说明
 
-`build_ffmpeg.sh` 支持以下环境变量，可在运行脚本时覆盖默认值：
+`build-ffmpeg-android.sh` 支持以下环境变量，可在运行脚本时覆盖默认值：
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `NDK_PATH` | `$(pwd)/android-ndk-r28c` | NDK 安装路径 |
 | `API_LEVEL` | `24` | 最小 Android API 级别 |
 | `JOBS` | `$(nproc)` | 编译并行线程数 |
+| `BUILD_BASE_DIR` | `$(pwd)/ffmpeg-build` | 每架构独立的 out-of-tree 构建目录 |
 | `ENABLE_GPL` | `false` | 是否启用 GPL 组件（x264/x265） |
 | `ENABLE_NONFREE` | `false` | 是否启用 nonfree 组件（fdk-aac） |
+| `ENABLE_OPENSSL` | `auto` | HTTPS/TLS 支持：`auto` 检测到 OpenSSL 产物就启用，`true` 强制启用（缺失则报错），`false` 关闭 |
+| `OPENSSL_ROOT_DIR` | 空 | OpenSSL 产物根目录；留空用 `ffmpeg-android/<abi>/openssl`。自定义时脚本会依次尝试 `<root>/<abi>`、`<root>/<abi>/openssl`、`<root>/openssl/<abi>` |
 
-### 商业用途建议
+## 启用 HTTPS
+
+光 `--enable-protocol=https,tls` 还不够，还需要 `--enable-openssl`，以及 OpenSSL 的 `-I<include>`、`-L<lib>` 和 `-lssl -lcrypto`。脚本检测到 OpenSSL 产物后会自动加上这些参数；OpenSSL 3 是 Apache-2.0，与 LGPL 兼容。
+
+产物按架构放在 `openssl-android/<abi>/{include,lib}`（每架构需有 `include/openssl/ssl.h` 和 `lib/libssl.*`、`lib/libcrypto.*`），然后：
+
+```shell
+export OPENSSL_ROOT_DIR="$(pwd)/openssl-android"
+chmod +x build-ffmpeg-android.sh
+./build-ffmpeg-android.sh
+```
+
+## 商业用途建议
 
 - 保持 `ENABLE_GPL=false`，仅使用纯 **LGPL** 组件，避免 GPL 传染。
 - 编译产物为动态库（`--enable-shared --disable-static`），符合 LGPL 要求，允许最终用户替换库文件。
