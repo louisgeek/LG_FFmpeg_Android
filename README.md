@@ -62,7 +62,7 @@ chmod +x build-ffmpeg-android.sh
 
 默认编译后在 `ffmpeg-android/` 目录下生成不同平台的 `.so` 和 `include` 等文件。
 
-脚本采用主流做法：每架构独立的 **out-of-tree** 构建目录（`ffmpeg-build/<abi>/`）、发布版 strip 符号、HTTPS 走 OpenSSL；全程不引入 GPL 组件。
+脚本采用主流做法：每架构独立的 **out-of-tree** 构建目录（`ffmpeg-build/<abi>/`）、发布版 strip 符号、HTTPS 走 OpenSSL；默认不引入 GPL 组件。
 
 ## 配置说明
 
@@ -87,6 +87,16 @@ chmod +x build-ffmpeg-android.sh
 
 ```shell
 export OPENSSL_ROOT_DIR="$(pwd)/openssl-android"
+export ANDROID_NDK_ROOT=/home/louis/AndroidDev/android-ndk-r28c
+chmod +x build-ffmpeg-android.sh
+./build-ffmpeg-android.sh
+```
+
+```shell
+# 禁用 HTTPS
+export ENABLE_OPENSSL=false
+# 可选，但建议一并清掉，避免误以为还在用：
+unset OPENSSL_ROOT_DIR
 export ANDROID_NDK_ROOT=/home/louis/AndroidDev/android-ndk-r28c
 chmod +x build-ffmpeg-android.sh
 ./build-ffmpeg-android.sh

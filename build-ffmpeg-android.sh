@@ -80,6 +80,11 @@ ARCHS=(
     "x86_64|x86_64|x86_64-linux-android|x86-64|-fPIC -march=x86-64 -mtune=generic -msse4.2 -mpopcnt -m64"
 )
 
+# 协议列表: https/tls/rtmps 依赖 TLS，只有真正启用 OpenSSL 时才请求，
+# 否则 FFmpeg configure 会打印一堆 "Disabled xxx because ..." 警告
+BASE_PROTOCOLS="file,http,tcp,crypto,data,rtmp"
+TLS_PROTOCOLS="https,tls,rtmps"
+
 # 通用 configure 选项 (LGPL 合规的核心组件)
 COMMON_CONFIGURE_FLAGS=(
     --target-os=android
@@ -107,23 +112,21 @@ COMMON_CONFIGURE_FLAGS=(
     --enable-stripping
     --enable-pic
     # 核心解码器 (LGPL 安全)
-    --enable-decoder=h264,hevc,mpeg4,mjpeg,vp8,vp9,aac,mp3,opus,vorbis,flac,pcm*
+    --enable-decoder=h264,hevc,mpeg4,mjpeg,vp8,vp9,aac,mp3,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le,pcm_alaw,pcm_mulaw
     # 核心编码器 (LGPL 安全: FFmpeg 没有内建 H.264/HEVC 软编码器，需 GPL 的 libx264/x265 或硬编)
-    --enable-encoder=mpeg4,mjpeg,aac,mp3,pcm*
+    --enable-encoder=mpeg4,mjpeg,aac,mp3,pcm_s16le,pcm_s24le,pcm_f32le,pcm_alaw,pcm_mulaw
     --enable-parser=h264,hevc,mpeg4video,mjpeg,vp8,vp9,aac,mp3,opus,flac
     # hls 用于 m3u8 + mpegts/fMP4；crypto/data 用于 AES-128 加密分片与 EXT-X-MAP
     --enable-demuxer=h264,hevc,matroska,mov,mpegts,mp3,flv,ogg,wav,mp4,hls
     --enable-muxer=mp4,mov,matroska,mpegts,mp3,flv,ogg,wav
-    # 常用滤镜
-    --enable-filter=scale,crop,resample,transpose,rotate,overlay,eq,brightness,contrast,saturation,hue,colorchannelmixer,volume,aresample,format
+    # 常用滤镜（eq 是 GPL，LGPL 配置下会被禁用，故不列）
+    --enable-filter=scale,crop,resample,transpose,rotate,overlay,brightness,contrast,saturation,hue,colorchannelmixer,volume,aresample,format
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,mp3_header_decompress
-    --enable-protocol=file,http,https,tcp,tls,crypto,data,rtmp,rtmps
+    # --enable-protocol 在 build_arch 中按 OpenSSL 检测结果组装（见 BASE_PROTOCOLS）
     --enable-indev=lavfi
-    --enable-outdev=lavfi
     # 网络相关 (LGPL)
     --enable-network
-    # 硬件加速 (Android MediaCodec，均为 LGPL；编码也走硬编，不引入 libx264/libx265)
-    --enable-hwaccel=h264_mediacodec,hevc_mediacodec,mpeg4_mediacodec,vp8_mediacodec,vp9_mediacodec
+    # Android MediaCodec 是 decoder/encoder，不是 hwaccel；硬编硬解走下面这些组件
     --enable-decoder=h264_mediacodec,hevc_mediacodec,mpeg4_mediacodec,vp8_mediacodec,vp9_mediacodec
     --enable-encoder=h264_mediacodec,hevc_mediacodec,vp8_mediacodec,vp9_mediacodec
 )
@@ -163,6 +166,7 @@ verify_openssl_page_size() {
     PAGE16_STATUS["${arch}"]="未检查"
     [[ -x "${readelf}" ]] || return 0
     local lib aligns a ok bad exp
+    local result="未检查"
     for lib in libssl.so libcrypto.so; do
         [[ -f "${libdir}/${lib}" ]] || continue
         # readelf -l 的 Align 是表头，实际值在每行 LOAD 的最后一列
@@ -180,12 +184,14 @@ verify_openssl_page_size() {
             (( ok )) || bad=1
         done <<<"${aligns}"
         if (( bad )); then
-            PAGE16_STATUS["${arch}"]="未对齐"
+            result="未对齐"
             log_warn "${lib} 存在 LOAD 段对齐小于 16KB(0x4000)，Android 15 / Google Play 可能判定不合规"
-        else
-            PAGE16_STATUS["${arch}"]="已对齐"
+        elif [[ "${result}" != "未对齐" ]]; then
+            # 两个库都必须对齐；不能让后一个库的"已对齐"覆盖前一个的结论
+            result="已对齐"
         fi
     done
+    PAGE16_STATUS["${arch}"]="${result}"
 }
 
 check_prerequisites() {
@@ -196,7 +202,10 @@ check_prerequisites() {
         log_error "找不到 aarch64 编译器，请检查 NDK_PATH 和 API_LEVEL"; exit 1; }
     command -v make >/dev/null || { log_error "未安装 make"; exit 1; }
     command -v tar >/dev/null || { log_error "未安装 tar"; exit 1; }
-    command -v curl >/dev/null || command -v wget >/dev/null || { log_error "需要 curl 或 wget 下载源码"; exit 1; }
+    # 已有源码包时不需要联网工具，别误报
+    if [[ ! -f "${FFMPEG_TARBALL}" ]]; then
+        command -v curl >/dev/null || command -v wget >/dev/null || { log_error "需要 curl 或 wget 下载源码"; exit 1; }
+    fi
     log_info "环境检查通过: NDK=${NDK_PATH}, API=${API_LEVEL}, JOBS=${JOBS}"
 }
 
@@ -311,10 +320,23 @@ build_arch() {
             PAGE16_STATUS["${ARCH_DIR}"]="静态链接(由 FFmpeg 链接保证)"
         fi
     else
-        log_warn "未启用 OpenSSL: https/rtmps 不可用（请放置 OpenSSL 产物或设置 OPENSSL_ROOT_DIR）"
+        if [[ "${ENABLE_OPENSSL}" == "false" ]]; then
+            # 用户主动关闭，不需要提示"请放置产物"
+            log_info "OpenSSL 已显式禁用 (ENABLE_OPENSSL=false)，https/rtmps 不可用"
+        else
+            # auto 模式确实没找到产物，仍提示如何启用
+            log_warn "auto 模式未找到 OpenSSL 产物，https/rtmps 不可用（如需 HTTPS 请放置产物或设置 OPENSSL_ROOT_DIR）"
+        fi
         PAGE16_STATUS["${ARCH_DIR}"]="未使用 OpenSSL"
     fi
     SSL_STATUS["${ARCH_DIR}"]="${ssl_mode}"
+
+    # 只在 SSL 可用时请求 https/tls/rtmps；禁用时连请求都不发，
+    # 避免 FFmpeg configure 输出 "Disabled tls_protocol because ..." 之类警告
+    local protocols="${BASE_PROTOCOLS}"
+    if [[ "${ssl_mode}" != "disabled" ]]; then
+        protocols="${protocols},${TLS_PROTOCOLS}"
+    fi
 
     # 组装 configure 参数
     local configure_flags=("${COMMON_CONFIGURE_FLAGS[@]}")
@@ -327,6 +349,7 @@ build_arch() {
         --ar="${TOOLCHAIN}/bin/llvm-ar"
         --nm="${TOOLCHAIN}/bin/llvm-nm"
         --strip="${TOOLCHAIN}/bin/llvm-strip"
+        --enable-protocol="${protocols}"
         # 不要再 -D__ANDROID_API__：带 API 后缀的 clang wrapper 已自动定义，
         # 手动加会导致满屏 macro redefined 警告
         --extra-cflags="${extra_cflags}"
@@ -338,10 +361,11 @@ build_arch() {
 
     # 条件启用 GPL / Nonfree
     if [[ "${ENABLE_GPL}" == "true" ]]; then
-        log_warn "启用 GPL 组件 (--enable-gpl, --enable-version3, --enable-libx264, --enable-libx265)"
+        # 用户显式开启，用 INFO 记录即可，不必用 WARN 制造紧张感
+        log_info "启用 GPL 组件 (--enable-gpl, --enable-version3, --enable-libx264, --enable-libx265)"
         configure_flags+=("${GPL_CONFIGURE_FLAGS[@]}")
         if [[ "${ENABLE_NONFREE}" == "true" ]]; then
-            log_warn "启用 Nonfree 组件 (--enable-nonfree, --enable-libfdk-aac)"
+            log_info "启用 Nonfree 组件 (--enable-nonfree, --enable-libfdk-aac)"
             configure_flags+=("${NONFREE_CONFIGURE_FLAGS[@]}")
         fi
     else
@@ -352,7 +376,8 @@ build_arch() {
     # 链接 .so 报 R_386_32 relocation 错误。x86/x86_64 仅供模拟器，
     # 走纯 C 即可，按架构彻底禁汇编（不影响 arm64/armv7）。
     if [[ "${ARCH_DIR}" == "x86" || "${ARCH_DIR}" == "x86_64" ]]; then
-        log_warn "${ARCH_DIR} 禁用全部汇编 (--disable-asm)，规避非 PIC 链接错误"
+        # 脚本主动选择的兼容性方案，原因已写明，用 INFO 即可
+        log_info "${ARCH_DIR} 禁用全部汇编 (--disable-asm)，规避非 PIC 链接错误"
         configure_flags+=(--disable-asm)
     fi
 
@@ -388,11 +413,22 @@ create_summary() {
     log_info "头文件位于: ${OUTPUT_BASE_DIR}/<arch>/include/"
     log_info "库文件位于: ${OUTPUT_BASE_DIR}/<arch>/lib/"
     log_info ""
-    log_info "=== LGPL 合规提示 ==="
+    log_info "=== 许可证与合规提示 ==="
     log_info "1. 仅编译了动态库 (.so)，允许最终用户替换库文件"
     log_info "2. 已启用 --disable-symver，生成无版本后缀的 .so，方便兼容性检查"
-    log_info "3. 未包含 GPL 组件 (x264/x265/fdk-aac)，硬编解码走 MediaCodec；如需 GPL 请设置 ENABLE_GPL=true"
-    log_info "4. OpenSSL 3 (Apache-2.0) 与 HLS/crypto/data 均为 LGPL 兼容"
+    if [[ "${ENABLE_GPL}" == "true" ]]; then
+        log_info "3. 已启用 GPL/version3 组件 (x264/x265)，产物受 GPL 约束，商用前请核对许可"
+        if [[ "${ENABLE_NONFREE}" == "true" ]]; then
+            log_info "   同时启用了 nonfree 组件 (fdk-aac)，分发限制更多"
+        fi
+    else
+        log_info "3. 未包含 GPL 组件 (x264/x265/fdk-aac)，硬编解码走 MediaCodec；如需 GPL 请设置 ENABLE_GPL=true"
+    fi
+    if [[ "${SSL_STATUS[*]:-}" == *shared* || "${SSL_STATUS[*]:-}" == *static* ]]; then
+        log_info "4. OpenSSL 3 (Apache-2.0) 与 HLS/crypto/data 均为 LGPL 兼容"
+    else
+        log_info "4. 本次未启用 OpenSSL，HTTPS 相关协议不可用"
+    fi
     log_info "5. 请随应用提供 FFmpeg 源码或书面获取源码的方式 (LGPL 要求)"
 }
 
@@ -400,6 +436,18 @@ create_summary() {
 # 主流程
 # -----------------------------------------------------------------------------
 main() {
+    # 先校验配置，避免先打印出无效值再报错
+    [[ "${ENABLE_OPENSSL}" == "auto" || "${ENABLE_OPENSSL}" == "true" || "${ENABLE_OPENSSL}" == "false" ]] || {
+        log_error "ENABLE_OPENSSL 只能是 auto / true / false"; exit 1; }
+    local flag
+    for flag in ENABLE_GPL ENABLE_NONFREE; do
+        [[ "${!flag}" == "true" || "${!flag}" == "false" ]] || {
+            log_error "${flag} 只能是 true / false"; exit 1; }
+    done
+    if [[ "${ENABLE_NONFREE}" == "true" && "${ENABLE_GPL}" != "true" ]]; then
+        log_warn "ENABLE_NONFREE=true 需要同时 ENABLE_GPL=true，本次将忽略 nonfree 组件"
+    fi
+
     log_info "================================================================="
     log_info "FFmpeg ${FFMPEG_VERSION} Android 编译开始"
     log_info "NDK: ${NDK_PATH}"
@@ -409,11 +457,11 @@ main() {
     log_info "GPL 组件: ${ENABLE_GPL}"
     log_info "Nonfree 组件: ${ENABLE_NONFREE}"
     log_info "OpenSSL/HTTPS: ${ENABLE_OPENSSL}"
-    log_info "OpenSSL 根目录: ${OPENSSL_ROOT_DIR:-${OUTPUT_BASE_DIR}/<abi>/openssl}"
+    # 显式禁用时不打印产物路径，避免误导（https/rtmps 已明确不可用）
+    if [[ "${ENABLE_OPENSSL}" != "false" ]]; then
+        log_info "OpenSSL 根目录: ${OPENSSL_ROOT_DIR:-${OUTPUT_BASE_DIR}/<abi>/openssl}"
+    fi
     log_info "================================================================="
-
-    [[ "${ENABLE_OPENSSL}" == "auto" || "${ENABLE_OPENSSL}" == "true" || "${ENABLE_OPENSSL}" == "false" ]] || {
-        log_error "ENABLE_OPENSSL 只能是 auto / true / false"; exit 1; }
 
     check_prerequisites
     download_ffmpeg
